@@ -158,7 +158,7 @@ export const hubConnectorExtension = {
       },
     },
     kind: 'extension',
-    version: '0.1.3',
+    version: '0.1.4',
     contractVersion: 1,
     implementation: 'implemented',
     capabilities: ['http:register', 'storage:read', 'storage:write'],
