@@ -1,0 +1,67 @@
+{
+  "name": "@justfeng/hh-hub-connector",
+  "version": "0.1.3",
+  "description": "Standalone Runtime Hub Relay connector plugin mounted on @justfeng/hh-secure-transport",
+  "license": "Apache-2.0",
+  "type": "module",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "exports": {
+    ".": "./extension.mjs"
+  },
+  "files": [
+    "LICENSE",
+    "README.md",
+    "configuration.mjs",
+    "extension.mjs",
+    "routes.mjs",
+    "ui/index.js",
+    "ui/style.css"
+  ],
+  "dependencies": {
+    "@justfeng/hh-secure-transport": "^0.1.2",
+    "qrcode": "1.5.4",
+    "ws": "8.22.0"
+  },
+  "hhPlugin": {
+    "kind": "extension",
+    "entry": "extension.mjs",
+    "export": "hubConnectorExtension",
+    "exclusive": true,
+    "ui": {
+      "contractVersion": 1,
+      "defaultLocale": "zh-CN",
+      "entries": {
+        "desktop": "index.js"
+      },
+      "contributions": [
+        {
+          "id": "configure",
+          "label": "公网 Hub 接入",
+          "labels": {
+            "en": "Hub Relay Connector"
+          },
+          "kind": "page",
+          "target": "app.navigation",
+          "mode": "append",
+          "icon": "link"
+        }
+      ],
+      "files": [
+        {
+          "path": "index.js",
+          "sha256": "35edfc0411356242ada365226ec897ca8458a1ba8b06ec0e900493fe3e14ac41"
+        },
+        {
+          "path": "style.css",
+          "sha256": "85b80cf5804f1f019e2a1744468a610ad4d522c1d6b419cf061ef915f715d2f8"
+        }
+      ]
+    }
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

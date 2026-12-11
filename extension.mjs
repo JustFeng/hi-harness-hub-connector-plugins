@@ -1,0 +1,334 @@
+import { readFile } from 'node:fs/promises';
+import QRCode from 'qrcode';
+import WebSocket from 'ws';
+import {
+  connectHostToHub,
+  createSecureHost,
+  toBase64Url,
+} from '@justfeng/hh-secure-transport';
+import { resolveRuntimeOptions } from './configuration.mjs';
+import { createLoopbackRuntimeClient } from './routes.mjs';
+
+function ok(data) {
+  return { status: 200, body: { ok: true, ...data } };
+}
+
+function fail(code, message) {
+  return { status: 200, body: { ok: false, code, message } };
+}
+
+function normalizeRelayUrl(value) {
+  const raw = typeof value === 'string' ? value.trim() : '';
+  if (!raw) return '';
+  const parsed = new URL(raw);
+  if (!['http:', 'https:'].includes(parsed.protocol)) {
+    throw new Error('URL must start with http:// or https://');
+  }
+  return parsed.href.replace(/\/+$/, '');
+}
+
+function normalizeClientAppUrl(value) {
+  const raw = typeof value === 'string' ? value.trim().replace(/#.*$/, '') : '';
+  if (!raw) return '';
+  const parsed = new URL(raw);
+  if (!['http:', 'https:'].includes(parsed.protocol)) {
+    throw new Error('URL must start with http:// or https://');
+  }
+  return raw;
+}
+
+function normalizeSettings(raw) {
+  return {
+    relayUrl: typeof raw?.relayUrl === 'string' ? raw.relayUrl.trim() : '',
+    hostToken: typeof raw?.hostToken === 'string' ? raw.hostToken.trim() : '',
+    clientAppUrl: typeof raw?.clientAppUrl === 'string' ? raw.clientAppUrl.trim() : '',
+  };
+}
+
+/**
+ * Pure Hub Connector: dials outbound from local Runtime Service to a Zero-Knowledge Hub Relay.
+ * Zero local HTTP server, zero X.509 cert handling, zero web bundle — strictly connects Host <-> Hub.
+ * Security:
+ * - hostToken authenticates Host registration (/v1/relay/host) and is NEVER put into QR invites.
+ * - Client authentication uses the Runtime Service's own one-time pairCode + Ed25519 device identity inside the QR.
+ */
+export async function startHubConnector({
+  stateDir,
+  relayUrl,
+  hostToken,
+  relayAuthToken, // Legacy alias for hostToken
+  clientAppUrl,
+  readRuntimeClient,
+}) {
+  const effectiveHostToken = hostToken || relayAuthToken || undefined;
+
+  const secureHost = await createSecureHost({
+    stateDir,
+    async dispatchRpc({ method, path, body }) {
+      const runtime = await readRuntimeClient();
+      return runtime.request(method, path, body);
+    },
+    openUpstreamSync({ cursor, onEvent, onClose }) {
+      let inner = null;
+      let stopped = false;
+      void readRuntimeClient()
+        .then((runtime) => {
+          if (stopped) return;
+          inner = runtime.openSync({ cursor, onEvent, onClose });
+        })
+        .catch(() => onClose?.());
+      return {
+        close() {
+          stopped = true;
+          inner?.close();
+        },
+      };
+    },
+  });
+
+  let hubState = 'connecting';
+  let lastError = null;
+  let lastErrorAt = null;
+  const hubConn = connectHostToHub({
+    relayUrl,
+    relayAuthToken: effectiveHostToken,
+    secureHost,
+    WebSocketImpl: WebSocket,
+    onState(s) {
+      hubState = s;
+      if (s === 'connected') {
+        lastError = null;
+        lastErrorAt = null;
+      }
+    },
+    onError(err) {
+      if (!err) {
+        lastError = null;
+        lastErrorAt = null;
+      } else {
+        lastError = err.message ?? String(err);
+        lastErrorAt = new Date().toISOString();
+      }
+    },
+  });
+
+  async function createHubPairInvite() {
+    // Runtime Service issues a one-time pairCode; hostToken is NEVER embedded in QR invites.
+    const invite = secureHost.createPairInvite({ relayUrl });
+    const encoded = toBase64Url(new TextEncoder().encode(JSON.stringify(invite)));
+    const pairUrl = clientAppUrl ? `${clientAppUrl.replace(/#.*$/, '')}#pair=${encoded}` : null;
+    const qrContent = pairUrl ?? JSON.stringify(invite);
+    const qrDataUrl = await QRCode.toDataURL(qrContent, { width: 224, margin: 2 });
+    return { invite, pairUrl, qrDataUrl };
+  }
+
+  return {
+    host: secureHost,
+    relayUrl,
+    clientAppUrl: clientAppUrl || null,
+    get hubState() {
+      return hubState;
+    },
+    get lastError() {
+      return lastError;
+    },
+    get lastErrorAt() {
+      return lastErrorAt;
+    },
+    createHubPairInvite,
+    close() {
+      hubConn.close();
+      secureHost.closeAll();
+    },
+  };
+}
+
+export const hubConnectorExtension = {
+  manifest: {
+    id: 'hub-connector',
+    name: '公网 Hub 接入',
+    description: '通过 @justfeng/hh-secure-transport 将本机 Runtime 出站接入零知识公网 Hub 中继。',
+    localization: {
+      defaultLocale: 'zh-CN',
+      translations: {
+        en: {
+          name: 'Hub Relay Connector',
+          description: 'Connect local Runtime outbound to a Zero-Knowledge Hub Relay via @justfeng/hh-secure-transport.',
+        },
+      },
+    },
+    kind: 'extension',
+    version: '0.1.3',
+    contractVersion: 1,
+    implementation: 'implemented',
+    capabilities: ['http:register', 'storage:read', 'storage:write'],
+  },
+
+  async create(api) {
+    const options = await resolveRuntimeOptions(api.request);
+    const settingsId = 'hub-connector-settings';
+    let loaded = false;
+    let revision = null;
+    let settings = normalizeSettings(null);
+    let active = null;
+
+    async function ensureLoaded() {
+      if (loaded) return;
+      const saved = await api.storage?.get(settingsId).catch(() => null);
+      revision = saved?.revision ?? null;
+      settings = normalizeSettings(saved?.value);
+      loaded = true;
+    }
+
+    async function saveSettings(next) {
+      if (api.storage?.put) {
+        const updated = await api.storage.put({
+          id: settingsId,
+          expectedRevision: revision,
+          value: next,
+        });
+        revision = updated.revision;
+      }
+      settings = next;
+    }
+
+    async function readRuntimeClient() {
+      const raw = JSON.parse(await readFile(options.connectionFile, 'utf8'));
+      return createLoopbackRuntimeClient(raw);
+    }
+
+    function statusPayload() {
+      return {
+        connected: Boolean(active),
+        hubState: active?.hubState ?? 'disconnected',
+        lastError: active?.lastError ?? null,
+        lastErrorAt: active?.lastErrorAt ?? null,
+        relayUrl: active?.relayUrl ?? (settings.relayUrl || null),
+        clientAppUrl: active?.clientAppUrl ?? (settings.clientAppUrl || null),
+        hostId: active?.host.hostId ?? null,
+        hasHostToken: Boolean(settings.hostToken),
+        settings: {
+          relayUrl: settings.relayUrl,
+          clientAppUrl: settings.clientAppUrl,
+          hostToken: settings.hostToken,
+        },
+        devices: active ? active.host.listDevices() : [],
+        blocked: active ? active.host.blockedList() : [],
+      };
+    }
+
+    api.http.register({
+      method: 'GET',
+      path: '/status',
+      async handle() {
+        await ensureLoaded();
+        return ok({ status: statusPayload() });
+      },
+    });
+
+    api.http.register({
+      method: 'POST',
+      path: '/connect',
+      async handle(req) {
+        await ensureLoaded();
+        let relayUrl = '';
+        try {
+          relayUrl = normalizeRelayUrl(req.body?.relayUrl);
+        } catch (err) {
+          return fail('invalid_url', err?.message ?? 'Invalid Hub Relay URL.');
+        }
+        if (!relayUrl) return fail('invalid_request', 'Hub Relay URL is required.');
+
+        let clientAppUrl = '';
+        if (typeof req.body?.clientAppUrl === 'string' && req.body.clientAppUrl.trim()) {
+          try {
+            clientAppUrl = normalizeClientAppUrl(req.body.clientAppUrl);
+          } catch (err) {
+            return fail('invalid_url', 'Client Web URL must start with http:// or https://.');
+          }
+        }
+
+        const hostToken =
+          typeof req.body?.hostToken === 'string'
+            ? req.body.hostToken.trim()
+            : typeof req.body?.relayAuthToken === 'string'
+              ? req.body.relayAuthToken.trim()
+              : '';
+
+        await saveSettings({ relayUrl, hostToken, clientAppUrl });
+
+        active?.close();
+        active = await startHubConnector({
+          stateDir: options.stateDir,
+          relayUrl,
+          hostToken: hostToken || undefined,
+          clientAppUrl: clientAppUrl || undefined,
+          readRuntimeClient,
+        });
+        return ok({ status: statusPayload() });
+      },
+    });
+
+    api.http.register({
+      method: 'POST',
+      path: '/disconnect',
+      async handle() {
+        await ensureLoaded();
+        active?.close();
+        active = null;
+        return ok({ status: statusPayload() });
+      },
+    });
+
+    api.http.register({
+      method: 'POST',
+      path: '/pair-invite',
+      async handle() {
+        await ensureLoaded();
+        if (!active) return fail('not_connected', 'Connect to a Hub Relay first.');
+        const result = await active.createHubPairInvite();
+        return ok({ ...result, status: statusPayload() });
+      },
+    });
+
+    api.http.register({
+      method: 'POST',
+      path: '/pair-clear',
+      async handle() {
+        await ensureLoaded();
+        if (!active) return ok({ cleared: 0, status: statusPayload() });
+        const cleared = active.host.clearPairInvites();
+        return ok({ cleared, status: statusPayload() });
+      },
+    });
+
+    api.http.register({
+      method: 'POST',
+      path: '/revoke',
+      async handle(req) {
+        await ensureLoaded();
+        if (!active) return fail('not_connected', 'Not connected.');
+        const deviceId = typeof req.body?.deviceId === 'string' ? req.body.deviceId : '';
+        return ok({ revoked: active.host.revokeDevice(deviceId), status: statusPayload() });
+      },
+    });
+
+    api.http.register({
+      method: 'POST',
+      path: '/unblock',
+      async handle(req) {
+        await ensureLoaded();
+        if (!active) return fail('not_connected', 'Not connected.');
+        const ip = typeof req.body?.ip === 'string' ? req.body.ip : '';
+        return ok({ unblocked: active.host.unblockIp(ip), status: statusPayload() });
+      },
+    });
+
+    return {
+      async stop() {
+        active?.close();
+        active = null;
+      },
+    };
+  },
+};

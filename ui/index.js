@@ -1,0 +1,335 @@
+export function mount(container, context) {
+  const isZh = String(context?.locale ?? 'zh-CN').toLowerCase().startsWith('zh');
+  const t = (zh, en) => (isZh ? zh : en);
+
+  const link = document.createElement('link');
+  link.rel = 'stylesheet';
+  link.href = new URL('./style.css', import.meta.url).href;
+  container.appendChild(link);
+
+  const root = document.createElement('div');
+  root.className = 'hc-root';
+  container.appendChild(root);
+
+  let disposed = false;
+  let initializedForm = false;
+  let state = {
+    connected: false,
+    hubState: 'disconnected',
+    lastError: null,
+    relayUrl: null,
+    clientAppUrl: null,
+    hostId: null,
+    settings: { relayUrl: '', hostToken: '', clientAppUrl: '' },
+    devices: [],
+    blocked: [],
+  };
+  let relayUrl = '';
+  let hostToken = '';
+  let clientAppUrl = '';
+  let pair = null;
+  let qrVisible = false;
+  let errorMsg = '';
+  let noticeMsg = '';
+  let copiedHint = false;
+  let pollTimer = null;
+
+  const req = (m, p, b) => context.client.request(m, p, b);
+
+  function esc(s) {
+    return String(s ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function syncPolling() {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (!disposed && state.connected && state.hubState !== 'connected') {
+      pollTimer = setInterval(() => {
+        if (!disposed) void refresh({ quiet: true });
+      }, 2000);
+    }
+  }
+
+  async function refresh({ quiet = false } = {}) {
+    try {
+      const res = await req('GET', '/status');
+      if (!disposed && res?.ok) {
+        state = res.status;
+        if (!initializedForm && state.settings) {
+          relayUrl = state.settings.relayUrl || '';
+          hostToken = state.settings.hostToken || '';
+          clientAppUrl = state.settings.clientAppUrl || '';
+          initializedForm = true;
+        }
+        if (!quiet) errorMsg = '';
+      }
+    } catch (err) {
+      if (!quiet) errorMsg = err?.message ?? t('无法读取 Hub 状态', 'Failed to load Hub status');
+    }
+    syncPolling();
+    if (!disposed) render();
+  }
+
+  function statusBadgeLabel(hubState) {
+    if (hubState === 'connected') return t('已连接', 'Connected');
+    if (hubState === 'connecting') return t('连接中…', 'Connecting…');
+    if (hubState === 'reconnecting') return t('重连中…', 'Reconnecting…');
+    return t('未连接', 'Disconnected');
+  }
+
+  function render() {
+    if (disposed) return;
+    const isOk = state.hubState === 'connected';
+    const isBusy = state.hubState === 'connecting' || state.hubState === 'reconnecting';
+    const pillClass = isOk ? 'on' : isBusy ? 'warn' : '';
+    const diagnosticError = errorMsg || (state.connected && !isOk ? state.lastError : '');
+
+    root.innerHTML = `
+      <div class="hc-hdr">
+        <div>
+          <h2>${t('公网 Hub 接入', 'Hub Relay Connector')}</h2>
+          <p class="hc-sub">${t('零知识 E2EE 出站隧道 · 内网免公网 IP', 'Zero-Knowledge Outbound E2EE Tunnel')} · Host: <code>${esc(state.hostId ?? '—')}</code></p>
+        </div>
+        <span class="hc-pill ${pillClass}">${statusBadgeLabel(state.hubState)}</span>
+      </div>
+
+      ${noticeMsg ? `<div class="hc-card" style="background:#f0fdf4;color:#166534;border-color:#bbf7d0;">${esc(noticeMsg)}</div>` : ''}
+
+      ${
+        diagnosticError
+          ? `<div class="hc-card hc-err">
+              <strong>${t('连接异常', 'Connection Error')}</strong>
+              <div>${esc(diagnosticError)}</div>
+              <div class="hc-hint">${t('请检查：1) 公网 Hub 端口是否已放行；2) Host Auth Token 是否与 Hub 启动日志中的 --host-token 一致；3) 若 Hub 用自签名证书，请确保使用受信任证书或先用 HTTP 排查。', 'Check: 1) Hub port reachability; 2) Host Auth Token matches --host-token on Hub; 3) Valid TLS cert if using HTTPS.')}</div>
+            </div>`
+          : ''
+      }
+
+      ${
+        !state.connected
+          ? `<div class="hc-card">
+              <div class="hc-field">
+                <label>${t('Hub Relay 地址（必填）', 'Hub Relay URL (required)')}</label>
+                <input id="hc-url" type="text" autocomplete="off" placeholder="https://hub.example.com:8787" value="${esc(relayUrl)}" />
+              </div>
+              <div class="hc-field">
+                <label>${t('Host 注册凭证（--host-token，防陌生人白嫖私有 Hub）', 'Host Auth Token (--host-token, prevents unauthorized Hosts)')}</label>
+                <input id="hc-host-tok" class="hc-secret" type="text" autocomplete="off" spellcheck="false" placeholder="${t('粘贴 Hub 启动日志打印的 Host Auth Token', 'Paste Host Auth Token from Hub startup logs')}" value="${esc(hostToken)}" />
+                <div class="hc-hint">${t('仅用于本机 Runtime 向 Hub 注册，绝不会写入手机配对二维码。', 'Used only by this Host to register with Hub. Never embedded in pairing QR.')}</div>
+              </div>
+              <div class="hc-field">
+                <label>${t('独立移动端页面 URL（可选，用于生成扫码直达链接）', 'Standalone Client Web URL (optional, for 1-click QR)')}</label>
+                <input id="hc-cli" type="text" autocomplete="off" placeholder="https://m.example.com:8792" value="${esc(clientAppUrl)}" />
+                <div class="hc-hint">${t('点击「显示配对二维码」时，本机 Runtime Service 会自动生成 3 分钟一次性配对凭证并写入二维码，手机扫这一个码即可完成端到端加密配对。', 'When generating a QR code, your local Runtime Service automatically mints a 3-minute one-time pairing token inside the QR.')}</div>
+              </div>
+            </div>`
+          : `<div class="hc-card">
+              <div class="hc-kv"><span>${t('目标 Hub', 'Hub Relay')}</span><code>${esc(state.relayUrl)}</code></div>
+              ${state.clientAppUrl ? `<div class="hc-kv"><span>${t('移动端页面', 'Client Web')}</span><code>${esc(state.clientAppUrl)}</code></div>` : ''}
+              <div class="hc-kv"><span>${t('安全隔离', 'Auth Isolation')}</span><span>${t('Host Token 已隔离，二维码仅含 E2EE 配对码', 'Host Token isolated; QR contains only E2EE invite')}</span></div>
+            </div>`
+      }
+
+      <div class="hc-actions">
+        <button id="hc-toggle" class="hc-btn primary">${state.connected ? t('断开 Hub', 'Disconnect') : t('连接 Hub', 'Connect to Hub')}</button>
+        <button id="hc-pair" class="hc-btn" ${state.connected ? '' : 'disabled'}>${pair && qrVisible ? t('收起二维码', 'Hide QR') : t('显示配对二维码', 'Show Pairing QR')}</button>
+        <button id="hc-refresh" class="hc-btn">${t('刷新状态', 'Refresh')}</button>
+      </div>
+
+      ${
+        pair && qrVisible
+          ? `<div class="hc-card hc-qr">
+              <img src="${pair.qrDataUrl}" width="184" height="184" alt="Hub Pairing QR" />
+              <div style="flex:1;min-width:210px;">
+                <div class="hc-hint" style="margin-top:0;margin-bottom:8px;">${t('每次更换二维码，旧码立即失效；单码 3 分钟有效且仅限使用一次。', 'Rotating immediately invalidates prior QR; each code is single-use for 3 min.')}</div>
+                ${
+                  pair.pairUrl
+                    ? `<label>${t('一键配对链接（手机浏览器打开即配对）', '1-Click Pairing Link')}</label>
+                       <div style="display:flex;gap:6px;margin-bottom:8px;">
+                         <input id="hc-pair-url" readonly value="${esc(pair.pairUrl)}" />
+                         <button id="hc-copy-url" class="hc-btn">${copiedHint ? t('已复制', 'Copied') : t('复制', 'Copy')}</button>
+                       </div>`
+                    : ''
+                }
+                <details class="hc-adv" style="margin-top:4px;padding-top:6px;">
+                  <summary>${t('查看一次性配对 JSON', 'Show One-Time Pairing JSON')}</summary>
+                  <textarea readonly rows="3" style="margin-top:6px;">${esc(JSON.stringify(pair.invite))}</textarea>
+                </details>
+                <div class="hc-actions" style="margin-top:10px;margin-bottom:0;">
+                  <button id="hc-rotate-qr" class="hc-btn">${t('更换二维码', 'Rotate QR')}</button>
+                  <button id="hc-hide-qr" class="hc-btn">${t('收起', 'Hide')}</button>
+                  <button id="hc-revoke-qr" class="hc-btn danger">${t('作废并收起', 'Invalidate & Hide')}</button>
+                </div>
+              </div>
+            </div>`
+          : pair && !qrVisible
+            ? `<div class="hc-card" style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+                <span class="hc-sub" style="margin:0;">${t('配对二维码已隐藏（防旁观）。可随时重新展开、更换或作废。', 'Pairing QR is hidden. Expand, rotate, or invalidate anytime.')}</span>
+                <div style="display:flex;gap:6px;">
+                  <button id="hc-expand-qr" class="hc-btn">${t('展开二维码', 'Show QR')}</button>
+                  <button id="hc-revoke-qr" class="hc-btn danger">${t('作废', 'Invalidate')}</button>
+                </div>
+              </div>`
+            : ''
+      }
+
+      <h3>${t('已配对设备', 'Paired Devices')} (${state.devices.length})</h3>
+      ${
+        state.devices.length === 0
+          ? `<p class="hc-sub">${t('暂无已配对设备。', 'No paired devices.')}</p>`
+          : state.devices
+              .map(
+                (d) => `<div class="hc-row">
+                  <div><strong>${esc(d.deviceName)}</strong> <span class="hc-sub"><code>${esc(d.deviceId)}</code> · ${d.online ? t('在线', 'Online') : t('离线', 'Offline')}</span></div>
+                  <button class="hc-btn danger" data-revoke="${esc(d.deviceId)}">${t('撤销', 'Revoke')}</button>
+                </div>`,
+              )
+              .join('')
+      }
+
+      ${
+        (state.blocked?.length ?? 0) > 0
+          ? `<h3 style="margin-top:16px;">${t('异常拦截 IP', 'Blocked IPs')} (${state.blocked.length})</h3>
+             ${state.blocked
+               .map(
+                 (b) => `<div class="hc-row">
+                   <div><code>${esc(b.ip)}</code> <span class="hc-sub">${t('失败', 'Failures')}: ${b.failures} · ${t('解封时间', 'Until')}: ${esc(b.blockedUntil)}</span></div>
+                   <button class="hc-btn" data-unblock="${esc(b.ip)}">${t('移出黑名单', 'Unblock')}</button>
+                 </div>`,
+               )
+               .join('')}`
+          : ''
+      }
+    `;
+
+    root.querySelector('#hc-url')?.addEventListener('input', (e) => (relayUrl = e.target.value));
+    root.querySelector('#hc-host-tok')?.addEventListener('input', (e) => (hostToken = e.target.value));
+    root.querySelector('#hc-cli')?.addEventListener('input', (e) => (clientAppUrl = e.target.value));
+    root.querySelector('#hc-refresh')?.addEventListener('click', () => void refresh());
+    root.querySelector('#hc-copy-url')?.addEventListener('click', async () => {
+      if (pair?.pairUrl && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(pair.pairUrl);
+        copiedHint = true;
+        render();
+        setTimeout(() => {
+          copiedHint = false;
+          if (!disposed) render();
+        }, 1800);
+      }
+    });
+    root.querySelector('#hc-toggle')?.addEventListener('click', async () => {
+      try {
+        errorMsg = '';
+        const res = state.connected
+          ? await req('POST', '/disconnect', {})
+          : await req('POST', '/connect', { relayUrl, hostToken, clientAppUrl });
+        if (res?.ok) state = res.status;
+        else if (res?.message) errorMsg = res.message;
+        if (!state.connected) {
+          pair = null;
+          qrVisible = false;
+        }
+      } catch (err) {
+        errorMsg = err?.message ?? t('操作失败', 'Action failed');
+      }
+      syncPolling();
+      render();
+      // Give outbound WS ~400ms to connect or fail immediately, then pull fresh state
+      if (state.connected) {
+        setTimeout(() => {
+          if (!disposed) void refresh({ quiet: true });
+        }, 450);
+      }
+    });
+    async function issueFreshQr() {
+      try {
+        errorMsg = '';
+        noticeMsg = '';
+        const res = await req('POST', '/pair-invite', {});
+        if (res?.ok) {
+          pair = res;
+          qrVisible = true;
+          state = res.status;
+          noticeMsg = t('已生成新二维码（上一张二维码已立即失效）', 'New QR generated (previous QR invalidated immediately)');
+        } else if (res?.message) {
+          errorMsg = res.message;
+        }
+      } catch (err) {
+        errorMsg = err?.message ?? t('生成配对码失败', 'Failed to generate pairing invite');
+      }
+      render();
+    }
+
+    root.querySelector('#hc-pair')?.addEventListener('click', () => {
+      if (pair && qrVisible) {
+        qrVisible = false;
+        render();
+        return;
+      }
+      if (pair && !qrVisible) {
+        qrVisible = true;
+        render();
+        return;
+      }
+      void issueFreshQr();
+    });
+
+    root.querySelector('#hc-expand-qr')?.addEventListener('click', () => {
+      qrVisible = true;
+      render();
+    });
+
+    root.querySelector('#hc-hide-qr')?.addEventListener('click', () => {
+      qrVisible = false;
+      render();
+    });
+
+    root.querySelector('#hc-rotate-qr')?.addEventListener('click', () => void issueFreshQr());
+
+    root.querySelector('#hc-revoke-qr')?.addEventListener('click', async () => {
+      try {
+        errorMsg = '';
+        const res = await req('POST', '/pair-clear', {});
+        if (res?.ok) state = res.status;
+        pair = null;
+        qrVisible = false;
+        noticeMsg = t('当前二维码已立即作废并隐藏', 'Current pairing QR invalidated and hidden');
+      } catch (err) {
+        errorMsg = err?.message ?? t('作废失败', 'Failed to invalidate QR');
+      }
+      render();
+    });
+    root.querySelectorAll('[data-revoke]').forEach((b) =>
+      b.addEventListener('click', async () => {
+        const res = await req('POST', '/revoke', { deviceId: b.getAttribute('data-revoke') });
+        if (res?.ok) state = res.status;
+        render();
+      }),
+    );
+    root.querySelectorAll('[data-unblock]').forEach((b) =>
+      b.addEventListener('click', async () => {
+        const res = await req('POST', '/unblock', { ip: b.getAttribute('data-unblock') });
+        if (res?.ok) state = res.status;
+        render();
+      }),
+    );
+  }
+
+  render();
+  void refresh();
+
+  return {
+    unmount() {
+      disposed = true;
+      if (pollTimer) clearInterval(pollTimer);
+      root.remove();
+      link.remove();
+    },
+  };
+}
