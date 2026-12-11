@@ -6,14 +6,16 @@ Designed for NAT / firewall traversal with **zero inbound ports**, **zero local 
 
 ## Dependencies
 
-- **Runtime Dependency**: [`@justfeng/hh-secure-transport`](https://www.npmjs.com/package/@justfeng/hh-secure-transport) (`^0.1.2`) — owns the Host's `Ed25519` identity (`hostId = SHA-256(hostSignPublic)[0..24]`), E2EE handshakes, device registry, and outbound Hub WebSocket agent.
-- **Hub Server**: Works with [`@justfeng/hh-hub-relay`](https://www.npmjs.com/package/@justfeng/hh-hub-relay) (`>=0.1.3`).
+- **Runtime Dependency**: [`@justfeng/hh-secure-transport`](https://www.npmjs.com/package/@justfeng/hh-secure-transport) (`^0.1.3`) — owns the Host's `Ed25519` identity (`hostId = SHA-256(hostSignPublic)[0..24]`), E2EE handshakes, device registry, and outbound Hub WebSocket agent with 15s `ping/pong` heartbeat and OS sleep/wake fast reconnect.
+- **Hub Server**: Works with [`@justfeng/hh-hub-relay`](https://www.npmjs.com/package/@justfeng/hh-hub-relay) (`>=0.1.4`).
 - **Client UI**: Works with the standalone Mobile/Web client (`hi-harness-mobile-hub-client-demo`).
 
-## Security Model
+## Security & Resilience Model
 
 - **`Host Auth Token` (`--host-token`)**: Issued by your Hub Relay server and entered in this Desktop plugin to prevent unauthorized Hosts from freeloading your private Hub. **Never embedded in pairing QR codes.**
+- **Client-Only `Host Display Name`**: Defaults to the machine hostname and can be customized in Settings. Placed **only** inside the QR invite so multi-host clients display each computer's name instead of the Hub hostname; **never sent to or seen by the Hub**.
 - **One-Time QR `pairCode`**: Automatically minted by your local Runtime Service when clicking **Show Pairing QR**. Rotating a QR **immediately invalidates** the previous QR code.
+- **Automatic Sleep/Wake Recovery**: Maintains a 15-second WebSocket heartbeat and wall-clock jump detector so connections recover automatically within seconds after laptop sleep/wake.
 - **Zero-Knowledge Relay**: The Hub only sees `hostId`, `deviceId`, and encrypted bytes; it cannot decrypt messages, pairing codes, or Runtime tokens.
 
 ## Installation & Updates (hi harness Desktop App)
@@ -30,6 +32,7 @@ Designed for NAT / firewall traversal with **zero inbound ports**, **zero local 
 1. Start your Hub Relay server (`@justfeng/hh-hub-relay`) and copy the printed **Host Auth Token**.
 2. Open **Hub Relay Connector** (`公网 Hub 接入`) in hi harness Desktop Settings.
 3. Fill in:
+   - **Host Display Name**: e.g. `My MacBook` (defaults to OS hostname; shown only in paired clients, never sent to Hub)
    - **Hub Relay URL**: e.g. `https://hub.example.com:8787`
    - **Host Auth Token**: paste the `--host-token` from your Hub server
    - **Standalone Client Web URL** *(optional)*: e.g. `https://m.example.com:8792` or `https://m.example.com/demo/index.html` (used to generate 1-click `#pair=...` QR links)
