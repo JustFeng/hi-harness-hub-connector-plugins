@@ -1,3 +1,4 @@
+import { hostname } from 'node:os';
 import { readFile } from 'node:fs/promises';
 import QRCode from 'qrcode';
 import WebSocket from 'ws';
@@ -37,11 +38,16 @@ function normalizeClientAppUrl(value) {
   return raw;
 }
 
+function defaultHostName() {
+  return hostname().replace(/\.local$/i, '') || 'hi-harness-host';
+}
+
 function normalizeSettings(raw) {
   return {
     relayUrl: typeof raw?.relayUrl === 'string' ? raw.relayUrl.trim() : '',
     hostToken: typeof raw?.hostToken === 'string' ? raw.hostToken.trim() : '',
     clientAppUrl: typeof raw?.clientAppUrl === 'string' ? raw.clientAppUrl.trim() : '',
+    hostName: typeof raw?.hostName === 'string' && raw.hostName.trim() ? raw.hostName.trim().slice(0, 64) : defaultHostName(),
   };
 }
 
@@ -58,9 +64,11 @@ export async function startHubConnector({
   hostToken,
   relayAuthToken, // Legacy alias for hostToken
   clientAppUrl,
+  hostName,
   readRuntimeClient,
 }) {
   const effectiveHostToken = hostToken || relayAuthToken || undefined;
+  const effectiveHostName = (typeof hostName === 'string' && hostName.trim() ? hostName.trim() : defaultHostName()).slice(0, 64);
 
   const secureHost = await createSecureHost({
     stateDir,
@@ -114,7 +122,8 @@ export async function startHubConnector({
 
   async function createHubPairInvite() {
     // Runtime Service issues a one-time pairCode; hostToken is NEVER embedded in QR invites.
-    const invite = secureHost.createPairInvite({ relayUrl });
+    // hostName is placed ONLY in the client QR invite and is NEVER sent to the Hub.
+    const invite = secureHost.createPairInvite({ relayUrl, hostName: effectiveHostName });
     const encoded = toBase64Url(new TextEncoder().encode(JSON.stringify(invite)));
     const pairUrl = clientAppUrl ? `${clientAppUrl.replace(/#.*$/, '')}#pair=${encoded}` : null;
     const qrContent = pairUrl ?? JSON.stringify(invite);
@@ -126,6 +135,7 @@ export async function startHubConnector({
     host: secureHost,
     relayUrl,
     clientAppUrl: clientAppUrl || null,
+    hostName: effectiveHostName,
     get hubState() {
       return hubState;
     },
@@ -205,12 +215,14 @@ export const hubConnectorExtension = {
         lastErrorAt: active?.lastErrorAt ?? null,
         relayUrl: active?.relayUrl ?? (settings.relayUrl || null),
         clientAppUrl: active?.clientAppUrl ?? (settings.clientAppUrl || null),
+        hostName: active?.hostName ?? settings.hostName,
         hostId: active?.host.hostId ?? null,
         hasHostToken: Boolean(settings.hostToken),
         settings: {
           relayUrl: settings.relayUrl,
           clientAppUrl: settings.clientAppUrl,
           hostToken: settings.hostToken,
+          hostName: settings.hostName,
         },
         devices: active ? active.host.listDevices() : [],
         blocked: active ? active.host.blockedList() : [],
@@ -255,7 +267,12 @@ export const hubConnectorExtension = {
               ? req.body.relayAuthToken.trim()
               : '';
 
-        await saveSettings({ relayUrl, hostToken, clientAppUrl });
+        const hostName =
+          typeof req.body?.hostName === 'string' && req.body.hostName.trim()
+            ? req.body.hostName.trim().slice(0, 64)
+            : defaultHostName();
+
+        await saveSettings({ relayUrl, hostToken, clientAppUrl, hostName });
 
         active?.close();
         active = await startHubConnector({
@@ -263,6 +280,7 @@ export const hubConnectorExtension = {
           relayUrl,
           hostToken: hostToken || undefined,
           clientAppUrl: clientAppUrl || undefined,
+          hostName,
           readRuntimeClient,
         });
         return ok({ status: statusPayload() });

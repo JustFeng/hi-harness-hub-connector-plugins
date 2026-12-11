@@ -20,13 +20,14 @@ export function mount(container, context) {
     relayUrl: null,
     clientAppUrl: null,
     hostId: null,
-    settings: { relayUrl: '', hostToken: '', clientAppUrl: '' },
+    settings: { relayUrl: '', hostToken: '', clientAppUrl: '', hostName: '' },
     devices: [],
     blocked: [],
   };
   let relayUrl = '';
   let hostToken = '';
   let clientAppUrl = '';
+  let hostName = '';
   let pair = null;
   let qrVisible = false;
   let errorMsg = '';
@@ -65,6 +66,7 @@ export function mount(container, context) {
           relayUrl = state.settings.relayUrl || '';
           hostToken = state.settings.hostToken || '';
           clientAppUrl = state.settings.clientAppUrl || '';
+          hostName = state.settings.hostName || '';
           initializedForm = true;
         }
         if (!quiet) errorMsg = '';
@@ -115,6 +117,10 @@ export function mount(container, context) {
         !state.connected
           ? `<div class="hc-card">
               <div class="hc-field">
+                <label>${t('本机显示名称（仅写入二维码供手机区分多台电脑，不向 Hub 暴露）', 'Host Display Name (only embedded in QR for client display; never sent to Hub)')}</label>
+                <input id="hc-host-name" type="text" autocomplete="off" placeholder="My MacBook" value="${esc(hostName)}" />
+              </div>
+              <div class="hc-field">
                 <label>${t('Hub Relay 地址（必填）', 'Hub Relay URL (required)')}</label>
                 <input id="hc-url" type="text" autocomplete="off" placeholder="https://hub.example.com:8787" value="${esc(relayUrl)}" />
               </div>
@@ -130,6 +136,7 @@ export function mount(container, context) {
               </div>
             </div>`
           : `<div class="hc-card">
+              <div class="hc-kv"><span>${t('本机名称', 'Host Name')}</span><strong>${esc(state.hostName || '—')}</strong></div>
               <div class="hc-kv"><span>${t('目标 Hub', 'Hub Relay')}</span><code>${esc(state.relayUrl)}</code></div>
               ${state.clientAppUrl ? `<div class="hc-kv"><span>${t('移动端页面', 'Client Web')}</span><code>${esc(state.clientAppUrl)}</code></div>` : ''}
               <div class="hc-kv"><span>${t('安全隔离', 'Auth Isolation')}</span><span>${t('Host Token 已隔离，二维码仅含 E2EE 配对码', 'Host Token isolated; QR contains only E2EE invite')}</span></div>
@@ -208,6 +215,7 @@ export function mount(container, context) {
       }
     `;
 
+    root.querySelector('#hc-host-name')?.addEventListener('input', (e) => (hostName = e.target.value));
     root.querySelector('#hc-url')?.addEventListener('input', (e) => (relayUrl = e.target.value));
     root.querySelector('#hc-host-tok')?.addEventListener('input', (e) => (hostToken = e.target.value));
     root.querySelector('#hc-cli')?.addEventListener('input', (e) => (clientAppUrl = e.target.value));
@@ -228,7 +236,7 @@ export function mount(container, context) {
         errorMsg = '';
         const res = state.connected
           ? await req('POST', '/disconnect', {})
-          : await req('POST', '/connect', { relayUrl, hostToken, clientAppUrl });
+          : await req('POST', '/connect', { relayUrl, hostToken, clientAppUrl, hostName });
         if (res?.ok) state = res.status;
         else if (res?.message) errorMsg = res.message;
         if (!state.connected) {
